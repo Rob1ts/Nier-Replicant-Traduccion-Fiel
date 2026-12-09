@@ -19,6 +19,8 @@ exactamente como estaba.
 Uso:
     python instalar_traduccion.py --juego "D:\\Juegos\\NieR Replicant ver.1.22474487139"
     python instalar_traduccion.py --juego "..." --revertir
+
+Si se ejecuta sin argumentos (o como .exe), abre un selector de carpeta.
 """
 import argparse
 import json
@@ -41,8 +43,13 @@ MOD_FILES = {
 }
 BACKUP_NAME = 'NierTraduccionFiel_backup'
 BACKUP_VERSION = 1
-HERE = os.path.dirname(os.path.abspath(__file__))
-MOD_DIR = os.path.normpath(os.path.join(HERE, '..', 'mod'))
+GAME_EXE = 'NieR Replicant ver.1.22474487139.exe'
+FROZEN = getattr(sys, 'frozen', False)
+if FROZEN:
+    MOD_DIR = os.path.join(sys._MEIPASS, 'mod')
+else:
+    MOD_DIR = os.path.normpath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'mod'))
 
 
 def zstd_multi(data):
@@ -127,6 +134,27 @@ def region_size(f):
     return f['compressed_size'] if f['is_compressed'] else f['uncompressed_size'] + f['buffer_size']
 
 
+def check_game_dir(path):
+    """Valida la carpeta elegida. Devuelve (ok, mensaje_de_error)."""
+    if not path or not os.path.isdir(path):
+        return False, 'La ruta no existe o no es una carpeta.'
+    if not os.path.isfile(os.path.join(path, GAME_EXE)):
+        return False, ('No se encuentra "' + GAME_EXE + '" en:\n\n' + path +
+                       '\n\nSelecciona la carpeta donde está instalado el juego '
+                       '(la que contiene su ejecutable).')
+    data = os.path.join(path, 'data')
+    missing = [n for n in ('info.arc', 'param.arc')
+               if not os.path.isfile(os.path.join(data, n))]
+    if missing:
+        return False, ('Se ha encontrado el ejecutable, pero falta en "data": '
+                       + ', '.join(missing) + '.\n\nLa instalación del juego parece incompleta.')
+    return True, ''
+
+
+def is_game_dir(path):
+    return check_game_dir(path)[0]
+
+
 def backup_dir(data_dir):
     return os.path.join(data_dir, BACKUP_NAME)
 
@@ -148,7 +176,7 @@ def create_backup(arc, info, buf, records, data_dir):
             fh.seek(f['offset'])
             blob = fh.read(reg)
             if len(blob) != reg:
-                sys.exit(f'No se pudieron leer los datos originales de {path}.')
+                raise RuntimeError(f'No se pudieron leer los datos originales de {path}.')
             fn = path.replace('/', '_') + '.bin'
             with open(os.path.join(bdir, fn), 'wb') as out:
                 out.write(blob)
@@ -159,34 +187,28 @@ def create_backup(arc, info, buf, records, data_dir):
     return bdir
 
 
-def main():
-    ap = argparse.ArgumentParser(description='Instala la traducción fiel en NieR Replicant ver.1.22474487139.')
-    ap.add_argument('--juego', required=True, help='Carpeta de instalación del juego')
-    ap.add_argument('--revertir', action='store_true', help='Restaura el juego al estado original')
-    args = ap.parse_args()
-
-    data_dir = os.path.join(args.juego, 'data')
+def revert(game_dir):
+    data_dir = os.path.join(game_dir, 'data')
     info = os.path.join(data_dir, 'info.arc')
     arc = os.path.join(data_dir, 'param.arc')
-    bdir = backup_dir(data_dir)
     man = manifest_path(data_dir)
+    if not os.path.exists(man):
+        return False, 'No hay respaldo de la traducción en esa carpeta; no se puede revertir.'
+    manifest = json.load(open(man, encoding='utf-8'))
+    with open(arc, 'r+b') as fh:
+        for path, e in manifest['entries'].items():
+            blob = open(os.path.join(backup_dir(data_dir), e['file']), 'rb').read()
+            fh.seek(e['offset'])
+            fh.write(blob)
+    shutil.copy2(os.path.join(backup_dir(data_dir), 'info.arc.original'), info)
+    return True, 'Traducción desinstalada: datos y tabla de contenidos originales restaurados.'
 
-    if args.revertir:
-        if not os.path.exists(man):
-            sys.exit('No hay respaldo de la traducción; no se puede revertir.')
-        manifest = json.load(open(man, encoding='utf-8'))
-        with open(arc, 'r+b') as fh:
-            for path, e in manifest['entries'].items():
-                blob = open(os.path.join(bdir, e['file']), 'rb').read()
-                fh.seek(e['offset'])
-                fh.write(blob)
-        shutil.copy2(os.path.join(bdir, 'info.arc.original'), info)
-        print('Traducción desinstalada: datos y tabla de contenidos originales restaurados.')
-        return
 
-    for p in (info, arc):
-        if not os.path.exists(p):
-            sys.exit(f'No se encuentra {p}. Comprueba la ruta del juego.')
+def install(game_dir):
+    data_dir = os.path.join(game_dir, 'data')
+    info = os.path.join(data_dir, 'info.arc')
+    arc = os.path.join(data_dir, 'param.arc')
+    man = manifest_path(data_dir)
 
     raw = open(info, 'rb').read()
     wl = window_log_from_frame(raw)
@@ -195,13 +217,14 @@ def main():
 
     missing = [k for k in MOD_FILES if k not in records]
     if missing:
-        sys.exit('No se encontraron en info.arc: ' + ', '.join(missing))
+        return False, 'La instalación del juego no es compatible: faltan en info.arc: ' + ', '.join(missing)
 
+    lines = []
     if not os.path.exists(man):
         bdir = create_backup(arc, info, buf, records, data_dir)
-        print(f'Respaldo completo creado en: {bdir}')
+        lines.append(f'Respaldo completo creado en: {bdir}')
     else:
-        print(f'Respaldo existente reutilizado: {bdir}')
+        lines.append(f'Respaldo existente reutilizado: {backup_dir(data_dir)}')
 
     with open(arc, 'r+b') as fh:
         for path, name in MOD_FILES.items():
@@ -211,18 +234,84 @@ def main():
             f = record_fields(buf, rec)
             region = region_size(f)
             if len(comp) > region:
-                sys.exit(f'{path}: no cabe en su región ({len(comp)} > {region}).')
+                return False, f'{path}: no cabe en su región ({len(comp)} > {region}).'
             fh.seek(f['offset'])
             fh.write(comp)
             fh.write(b'\0' * (region - len(comp)))
             struct.pack_into('<i', buf, rec + 12, len(comp))
             struct.pack_into('<i', buf, rec + 16, len(data))
-            print(f'  {path}: {len(data)} bytes -> {len(comp)} comprimidos (región {region})')
+            lines.append(f'{path}: {len(data)} bytes -> {len(comp)} comprimidos (región {region})')
 
     open(info, 'wb').write(compress(bytes(buf), wl))
-    print('\nTraducción instalada correctamente. ¡Disfruta del juego!')
-    print('Para revertir: python instalar_traduccion.py --juego "<ruta>" --revertir')
+    lines.append('')
+    lines.append('Traducción instalada correctamente. ¡Disfruta del juego!')
+    lines.append('Para revertir, vuelve a ejecutar el instalador y elige la opción de desinstalar.')
+    return True, '\n'.join(lines)
+
+
+# --------------------------------------------------------------------------- CLI
+def run_cli(args):
+    if not args.juego:
+        return 2
+    ok_dir, why = check_game_dir(args.juego)
+    if not ok_dir:
+        print('AVISO: no se puede instalar en esa carpeta.\n' + why)
+        return 1
+    ok, msg = revert(args.juego) if args.revertir else install(args.juego)
+    print(msg)
+    return 0 if ok else 1
+
+
+# --------------------------------------------------------------------------- GUI
+def run_gui():
+    import tkinter as tk
+    from tkinter import filedialog, messagebox
+
+    root = tk.Tk()
+    root.withdraw()
+
+    while True:
+        folder = filedialog.askdirectory(
+            title='Selecciona la carpeta del juego (la que contiene NieR Replicant ver.1.22474487139.exe)')
+        if not folder:
+            return 0
+        folder = os.path.normpath(folder)
+        ok_dir, why = check_game_dir(folder)
+        if ok_dir:
+            break
+        messagebox.showerror('Carpeta incorrecta', why)
+
+    if os.path.exists(manifest_path(os.path.join(folder, 'data'))):
+        action = messagebox.askyesnocancel(
+            'Traducción ya instalada',
+            'En esa carpeta ya hay una traducción instalada.\n\n'
+            '¿Quieres DESINSTALARLA y dejar el juego como estaba?\n'
+            'Pulsa "No" para reinstalarla de nuevo.',
+            icon='question')
+        if action is None:
+            return 0
+        if action:
+            ok, msg = revert(folder)
+            (messagebox.showinfo if ok else messagebox.showerror)('Resultado', msg)
+            return 0 if ok else 1
+
+    try:
+        ok, msg = install(folder)
+    except Exception as e:  # noqa: BLE001 - show any failure to the user
+        ok, msg = False, f'Error inesperado durante la instalación:\n{e}'
+    (messagebox.showinfo if ok else messagebox.showerror)('Traducción NieR Replicant', msg)
+    return 0 if ok else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Instala la traducción fiel en NieR Replicant ver.1.22474487139.')
+    ap.add_argument('--juego', help='Carpeta de instalación del juego')
+    ap.add_argument('--revertir', action='store_true', help='Restaura el juego al estado original')
+    args = ap.parse_args()
+    if len(sys.argv) > 1:
+        return run_cli(args)
+    return run_gui()
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.0.2
+
+- **Instalador `.exe` autónomo** (sin necesidad de Python): selector de carpeta,
+  mensajes de resultado y opción de desinstalar si ya estaba instalada.
+- **Validación de la ruta elegida**: comprueba que exista
+  `NieR Replicant ver.1.22474487139.exe` y la carpeta `data` con `info.arc` y
+  `param.arc`, con avisos distintos según lo que falte.
+- Se mantiene el modo línea de comandos del script de Python.
+
 ## v1.0.1
 
 Correcciones del instalador (revisión de código):

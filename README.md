@@ -50,7 +50,20 @@ La oficial añade a menudo contenido que no está en el japonés (por ejemplo
 
 ## Instalación
 
-Requisitos: el juego en PC, **Python 3.9 o superior** y el módulo `zstandard`:
+### Opción recomendada: instalador `.exe` (sin dependencias)
+
+Ejecuta `NieR_Replicant_Traduccion_Fiel.exe` del release y elige la carpeta donde
+está instalado el juego (la que contiene `NieR Replicant ver.1.22474487139.exe`).
+El instalador comprueba la ruta elegida y avisa si no encuentra el ejecutable del
+juego o si la instalación está incompleta. Se puede instalar en cualquier carpeta
+o disco.
+
+> Windows puede mostrar un aviso de SmartScreen por ser un ejecutable sin firma
+> comercial: elige «Más información → Ejecutar de todas formas».
+
+### Opción avanzada: script de Python
+
+Requisitos: **Python 3.9 o superior** y el módulo `zstandard`:
 
 ```powershell
 pip install zstandard
