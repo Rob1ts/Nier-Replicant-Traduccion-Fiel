@@ -1,0 +1,20 @@
+# Changelog
+
+## v1.0.1
+
+Correcciones del instalador (revisión de código):
+
+- **Reversión fiable**: antes de instalar se guarda un respaldo completo en
+  `data/NierTraduccionFiel_backup/` (bytes originales de cada región y la tabla de
+  contenidos original). `--revertir` restaura ambos y deja el juego como estaba.
+  Antes solo se restauraba `info.arc`, lo que dejaba el juego inconsistente.
+- **Corregido el offset de `is_compressed`** en el registro de la tabla de contenidos
+  (byte +25, no +21). El cálculo de la región de cada entrada ahora es correcto.
+- La instalación es idempotente y valida que el respaldo exista antes de reutilizarlo.
+
+## v1.0.0
+
+- Traducción completa al español de España desde el japonés: 18 900 / 18 900 cadenas
+  (`talk_all`, `text_common`, `info_all`, `radio_all`, `caption_all`).
+- Instalador en Python y documentación de las diferencias con la traducción oficial.
+- Realizada con asistencia del modelo SubQ Savant 1.4.

@@ -10,13 +10,18 @@ los términos de la Licencia Pública General GNU, versión 3 o posterior.
 
 Los XAP traducidos se guardan comprimidos con Zstandard en la región original
 de param.arc, y solo se actualizan los tamaños en la tabla de info.arc.
-El archivo info.arc original se conserva como info.arc.bak.
+
+Antes de modificar nada se guarda un respaldo completo (los bytes originales
+de cada región y la tabla de contenidos original) en
+data/NierTraduccionFiel_backup/, de modo que --revertir deja el juego
+exactamente como estaba.
 
 Uso:
     python instalar_traduccion.py --juego "D:\\Juegos\\NieR Replicant ver.1.22474487139"
     python instalar_traduccion.py --juego "..." --revertir
 """
 import argparse
+import json
 import os
 import shutil
 import struct
@@ -34,6 +39,8 @@ MOD_FILES = {
     'snow/text/radio_all': 'radio_all.xap',
     'snow/text/caption_all': 'caption_all.xap',
 }
+BACKUP_NAME = 'NierTraduccionFiel_backup'
+BACKUP_VERSION = 1
 HERE = os.path.dirname(os.path.abspath(__file__))
 MOD_DIR = os.path.normpath(os.path.join(HERE, '..', 'mod'))
 
@@ -77,7 +84,7 @@ def param_records(buf):
         return struct.unpack_from('<i', buf, p)[0]
 
     p = 12
-    name_off = p + i32(p); p += 4
+    p += 4
     data_off = p + i32(p); p += 4
     p = data_off
     n_arch = i32(p); p += 4
@@ -105,22 +112,76 @@ def param_records(buf):
     return records
 
 
+def record_fields(buf, rec):
+    return {
+        'offset': struct.unpack_from('<I', buf, rec + 8)[0] * 0x10,
+        'compressed_size': struct.unpack_from('<i', buf, rec + 12)[0],
+        'uncompressed_size': struct.unpack_from('<i', buf, rec + 16)[0],
+        'buffer_size': struct.unpack_from('<i', buf, rec + 20)[0],
+        'is_compressed': buf[rec + 25],
+    }
+
+
+def region_size(f):
+    """Bytes que ocupa la entrada en disco."""
+    return f['compressed_size'] if f['is_compressed'] else f['uncompressed_size'] + f['buffer_size']
+
+
+def backup_dir(data_dir):
+    return os.path.join(data_dir, BACKUP_NAME)
+
+
+def manifest_path(data_dir):
+    return os.path.join(backup_dir(data_dir), 'manifest.json')
+
+
+def create_backup(arc, info, buf, records, data_dir):
+    """Guarda los bytes originales de cada región y la tabla original."""
+    bdir = backup_dir(data_dir)
+    os.makedirs(bdir, exist_ok=True)
+    manifest = {'version': BACKUP_VERSION, 'entries': {}}
+    with open(arc, 'rb') as fh:
+        for path in MOD_FILES:
+            rec = records[path]
+            f = record_fields(buf, rec)
+            reg = region_size(f)
+            fh.seek(f['offset'])
+            blob = fh.read(reg)
+            if len(blob) != reg:
+                sys.exit(f'No se pudieron leer los datos originales de {path}.')
+            fn = path.replace('/', '_') + '.bin'
+            with open(os.path.join(bdir, fn), 'wb') as out:
+                out.write(blob)
+            manifest['entries'][path] = dict(f, file=fn)
+    with open(manifest_path(data_dir), 'w', encoding='utf-8') as out:
+        json.dump(manifest, out, indent=1)
+    shutil.copy2(info, os.path.join(bdir, 'info.arc.original'))
+    return bdir
+
+
 def main():
     ap = argparse.ArgumentParser(description='Instala la traducción fiel en NieR Replicant ver.1.22474487139.')
     ap.add_argument('--juego', required=True, help='Carpeta de instalación del juego')
-    ap.add_argument('--revertir', action='store_true', help='Restaura info.arc.bak y desinstala')
+    ap.add_argument('--revertir', action='store_true', help='Restaura el juego al estado original')
     args = ap.parse_args()
 
     data_dir = os.path.join(args.juego, 'data')
     info = os.path.join(data_dir, 'info.arc')
     arc = os.path.join(data_dir, 'param.arc')
-    bak = info + '.bak'
+    bdir = backup_dir(data_dir)
+    man = manifest_path(data_dir)
 
     if args.revertir:
-        if not os.path.exists(bak):
-            sys.exit('No existe info.arc.bak; no hay nada que revertir.')
-        shutil.copy2(bak, info)
-        print('Traducción desinstalada: se ha restaurado info.arc original.')
+        if not os.path.exists(man):
+            sys.exit('No hay respaldo de la traducción; no se puede revertir.')
+        manifest = json.load(open(man, encoding='utf-8'))
+        with open(arc, 'r+b') as fh:
+            for path, e in manifest['entries'].items():
+                blob = open(os.path.join(bdir, e['file']), 'rb').read()
+                fh.seek(e['offset'])
+                fh.write(blob)
+        shutil.copy2(os.path.join(bdir, 'info.arc.original'), info)
+        print('Traducción desinstalada: datos y tabla de contenidos originales restaurados.')
         return
 
     for p in (info, arc):
@@ -136,20 +197,22 @@ def main():
     if missing:
         sys.exit('No se encontraron en info.arc: ' + ', '.join(missing))
 
-    if not os.path.exists(bak):
-        shutil.copy2(info, bak)
-        print(f'Copia de seguridad creada: {bak}')
+    if not os.path.exists(man):
+        bdir = create_backup(arc, info, buf, records, data_dir)
+        print(f'Respaldo completo creado en: {bdir}')
+    else:
+        print(f'Respaldo existente reutilizado: {bdir}')
 
     with open(arc, 'r+b') as fh:
         for path, name in MOD_FILES.items():
             data = open(os.path.join(MOD_DIR, name), 'rb').read()
             comp = compress(data, 15)
             rec = records[path]
-            off = struct.unpack_from('<I', buf, rec + 8)[0] * 0x10
-            region = struct.unpack_from('<i', buf, rec + 12)[0]
+            f = record_fields(buf, rec)
+            region = region_size(f)
             if len(comp) > region:
                 sys.exit(f'{path}: no cabe en su región ({len(comp)} > {region}).')
-            fh.seek(off)
+            fh.seek(f['offset'])
             fh.write(comp)
             fh.write(b'\0' * (region - len(comp)))
             struct.pack_into('<i', buf, rec + 12, len(comp))

@@ -75,7 +75,13 @@ El instalador:
 python instalador\instalar_traduccion.py --juego "D:\Juegos\NieR Replicant ver.1.22474487139" --revertir
 ```
 
-También puedes restaurar manualmente `data/info.arc.bak` sobre `data/info.arc`.
+Antes de modificar nada, el instalador guarda en `data/NierTraduccionFiel_backup/`
+los **bytes originales** de cada región sustituida y la tabla de contenidos
+original (`info.arc.original`). La reversión restaura ambos, dejando el juego
+exactamente como estaba.
+
+> No restaures solo `info.arc.bak`: la traducción sustituye los datos en su sitio y
+> la tabla antigua apuntaría a datos nuevos con tamaños viejos.
 
 ## Estructura del repositorio
 
