@@ -23,6 +23,7 @@ Uso:
 Si se ejecuta sin argumentos (o como .exe), abre un selector de carpeta.
 """
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -151,8 +152,9 @@ def check_game_dir(path):
     return True, ''
 
 
-def is_game_dir(path):
-    return check_game_dir(path)[0]
+def sha_region(fh, offset, size):
+    fh.seek(offset)
+    return hashlib.sha256(fh.read(size)).hexdigest()
 
 
 def backup_dir(data_dir):
@@ -163,12 +165,20 @@ def manifest_path(data_dir):
     return os.path.join(backup_dir(data_dir), 'manifest.json')
 
 
+def save_manifest(man, manifest):
+    tmp = man + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as out:
+        json.dump(manifest, out, indent=1)
+    os.replace(tmp, man)
+
+
 def create_backup(arc, info, buf, records, data_dir):
     """Guarda los bytes originales de cada región y la tabla original."""
     bdir = backup_dir(data_dir)
     os.makedirs(bdir, exist_ok=True)
-    manifest = {'version': BACKUP_VERSION, 'entries': {}}
-    with open(arc, 'rb') as fh:
+    manifest = {'version': BACKUP_VERSION, 'info_sha_original': None, 'entries': {}}
+    with open(arc, 'rb') as fh, open(info, 'rb') as fi:
+        manifest['info_sha_original'] = hashlib.sha256(fi.read()).hexdigest()
         for path in MOD_FILES:
             rec = records[path]
             f = record_fields(buf, rec)
@@ -180,14 +190,15 @@ def create_backup(arc, info, buf, records, data_dir):
             fn = path.replace('/', '_') + '.bin'
             with open(os.path.join(bdir, fn), 'wb') as out:
                 out.write(blob)
-            manifest['entries'][path] = dict(f, file=fn)
-    with open(manifest_path(data_dir), 'w', encoding='utf-8') as out:
-        json.dump(manifest, out, indent=1)
+            manifest['entries'][path] = dict(
+                f, file=fn, sha_original=hashlib.sha256(blob).hexdigest(),
+                sha_installed=None)
+    save_manifest(manifest_path(data_dir), manifest)
     shutil.copy2(info, os.path.join(bdir, 'info.arc.original'))
     return bdir
 
 
-def revert(game_dir):
+def revert(game_dir, force=False):
     data_dir = os.path.join(game_dir, 'data')
     info = os.path.join(data_dir, 'info.arc')
     arc = os.path.join(data_dir, 'param.arc')
@@ -195,16 +206,38 @@ def revert(game_dir):
     if not os.path.exists(man):
         return False, 'No hay respaldo de la traducción en esa carpeta; no se puede revertir.'
     manifest = json.load(open(man, encoding='utf-8'))
+
+    already, changed = 0, []
+    with open(arc, 'rb') as fh:
+        for path, e in manifest['entries'].items():
+            h = sha_region(fh, e['offset'], e['compressed_size'] if e['is_compressed']
+                           else e['uncompressed_size'] + e['buffer_size'])
+            if e.get('sha_original') and h == e['sha_original']:
+                already += 1
+            elif e.get('sha_installed') and h != e['sha_installed']:
+                changed.append(path)
+    if changed and not force:
+        return False, ('La instalación ha cambiado desde que se creó el respaldo '
+                       '(¿se ha reinstalado o actualizado el juego?):\n'
+                       + '\n'.join(changed) +
+                       '\n\nPara no corromper nada no se ha restaurado. Si de verdad quieres '
+                       'forzarlo, usa --forzar.')
+
+    if already == len(manifest['entries']):
+        return True, 'El juego ya está en su estado original; no hay nada que revertir.'
+
     with open(arc, 'r+b') as fh:
         for path, e in manifest['entries'].items():
             blob = open(os.path.join(backup_dir(data_dir), e['file']), 'rb').read()
             fh.seek(e['offset'])
             fh.write(blob)
+            e['sha_installed'] = None
+    save_manifest(man, manifest)
     shutil.copy2(os.path.join(backup_dir(data_dir), 'info.arc.original'), info)
     return True, 'Traducción desinstalada: datos y tabla de contenidos originales restaurados.'
 
 
-def install(game_dir):
+def install(game_dir, force=False):
     data_dir = os.path.join(game_dir, 'data')
     info = os.path.join(data_dir, 'info.arc')
     arc = os.path.join(data_dir, 'param.arc')
@@ -224,25 +257,46 @@ def install(game_dir):
         bdir = create_backup(arc, info, buf, records, data_dir)
         lines.append(f'Respaldo completo creado en: {bdir}')
     else:
-        lines.append(f'Respaldo existente reutilizado: {backup_dir(data_dir)}')
+        bdir = backup_dir(data_dir)
+        lines.append(f'Respaldo existente reutilizado: {bdir}')
+    manifest = json.load(open(man, encoding='utf-8'))
 
-    with open(arc, 'r+b') as fh:
+    # 1. Pre-validar TODO antes de escribir nada. La región de referencia es la
+    #    original guardada en el respaldo, no la que haya ahora instalada.
+    plan = []
+    with open(arc, 'rb') as fh:
         for path, name in MOD_FILES.items():
+            e = manifest['entries'][path]
+            region = e['compressed_size'] if e['is_compressed'] else e['uncompressed_size'] + e['buffer_size']
+            h = sha_region(fh, e['offset'], region)
+            known = {e.get('sha_original'), e.get('sha_installed')} - {None}
+            if known and h not in known and not force:
+                return False, ('La instalación ha cambiado desde que se creó el respaldo '
+                               f'({path}). No se ha modificado nada.')
             data = open(os.path.join(MOD_DIR, name), 'rb').read()
             comp = compress(data, 15)
-            rec = records[path]
-            f = record_fields(buf, rec)
-            region = region_size(f)
             if len(comp) > region:
-                return False, f'{path}: no cabe en su región ({len(comp)} > {region}).'
+                return False, (f'{path}: no cabe en su región ({len(comp)} > {region}). '
+                               'No se ha modificado nada.')
+            plan.append((path, data, comp, records[path], e, region))
+
+    # 2. Escribir los datos y registrar la huella de lo instalado.
+    with open(arc, 'r+b') as fh:
+        for path, data, comp, rec, f, region in plan:
             fh.seek(f['offset'])
             fh.write(comp)
             fh.write(b'\0' * (region - len(comp)))
             struct.pack_into('<i', buf, rec + 12, len(comp))
             struct.pack_into('<i', buf, rec + 16, len(data))
+            manifest['entries'][path]['sha_installed'] = sha_region(fh, f['offset'], region)
             lines.append(f'{path}: {len(data)} bytes -> {len(comp)} comprimidos (región {region})')
 
-    open(info, 'wb').write(compress(bytes(buf), wl))
+    # 3. Escribir la tabla de contenidos de forma atómica.
+    tmp = info + '.tmp'
+    with open(tmp, 'wb') as f:
+        f.write(compress(bytes(buf), wl))
+    os.replace(tmp, info)
+    save_manifest(man, manifest)
     lines.append('')
     lines.append('Traducción instalada correctamente. ¡Disfruta del juego!')
     lines.append('Para revertir, vuelve a ejecutar el instalador y elige la opción de desinstalar.')
@@ -257,7 +311,7 @@ def run_cli(args):
     if not ok_dir:
         print('AVISO: no se puede instalar en esa carpeta.\n' + why)
         return 1
-    ok, msg = revert(args.juego) if args.revertir else install(args.juego)
+    ok, msg = revert(args.juego, args.forzar) if args.revertir else install(args.juego)
     print(msg)
     return 0 if ok else 1
 
@@ -291,7 +345,10 @@ def run_gui():
         if action is None:
             return 0
         if action:
-            ok, msg = revert(folder)
+            try:
+                ok, msg = revert(folder)
+            except Exception as e:  # noqa: BLE001 - show any failure to the user
+                ok, msg = False, f'Error inesperado durante la desinstalación:\n{e}'
             (messagebox.showinfo if ok else messagebox.showerror)('Resultado', msg)
             return 0 if ok else 1
 
@@ -307,6 +364,8 @@ def main():
     ap = argparse.ArgumentParser(description='Instala la traducción fiel en NieR Replicant ver.1.22474487139.')
     ap.add_argument('--juego', help='Carpeta de instalación del juego')
     ap.add_argument('--revertir', action='store_true', help='Restaura el juego al estado original')
+    ap.add_argument('--forzar', action='store_true',
+                    help='Con --revertir: restaura aunque la instalación haya cambiado')
     args = ap.parse_args()
     if len(sys.argv) > 1:
         return run_cli(args)
